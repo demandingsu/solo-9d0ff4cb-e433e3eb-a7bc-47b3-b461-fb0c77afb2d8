@@ -1,0 +1,164 @@
+# 乒乓球小组赛 · 免打核查服务（FastAPI + SQLite + Docker Compose）
+
+小组赛时间紧张时，赛务希望**只省掉“无论如何都不影响出线”的场次**。本服务用
+FastAPI 提供核查 API，SQLite 记录最多 6 人的单循环胜负与免打决定，并实现：
+
+- 排名规则：**总胜场 → 同胜场球员彼此间（同胜场集团内部）胜场 → 赛前种子顺序**。
+- 核查一场未赛场时：**固定所有已赛场次的赛果**，把其余所有未决定场次（未赛 /
+  免打 / 待补赛）逐场按两种胜负枚举；若存在一组其余场赛果，使目标场换一个赢家后
+  **前两名人选集合改变**，返回这组赛果（`witness.other_results`）和**两份名单**
+  （`qualifiers_if_a_wins` / `qualifiers_if_b_wins`，含完整排名）。
+- 只有**枚举全部组合都不改变晋级人选**（“无论其余场怎么打都不影响出线”），才允许
+  登记免打；否则 `POST /skip` 返回 `409 MATCH_SWING` 并带回证据。
+- 免打场在推算中**仍按 A 胜 / B 胜两种情形参与枚举**。
+- 已赛结果**更正**后，自动重查全部已登记免打场；一旦某免打场重新变得可左右出线，
+  自动把它改列 **`replay`（待补赛）** 并写审计事件；录入补赛结果后恢复为已赛。
+
+## 快速开始（Docker Compose，推荐）
+
+```bash
+docker compose up --build -d
+# 或前台运行：docker compose up --build
+```
+
+- 交互式 API 文档（主演示面）：<http://localhost:8000/docs>
+- ReDoc：<http://localhost:8000/redoc>
+- 中文演示控制台：<http://localhost:8000/demo>
+- 健康检查：<http://localhost:8000/api/health>
+
+首次启动会在命名卷 `tt-data`（容器内 `/data/tabletennis.db`）中自动播种一个
+可走通完整剧情的 6 人演示小组。重置演示数据：
+
+```bash
+curl -X POST http://localhost:8000/api/demo/reset
+```
+
+停止并保留数据：`docker compose down`；停止并删除数据卷：`docker compose down -v`。
+
+> 镜像基于 `python:3.12-slim`，启动命令与本地自测一致：
+> `uvicorn app.main:app --host 0.0.0.0 --port 8000`。
+
+## 本地直接运行（无 Docker 时）
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+APP_DB_PATH=./data/tabletennis.db .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+测试与端到端自测：
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest tests/ -q          # 12 个单元/API 用例
+.venv/bin/python scripts/selfcheck_http.py    # 对正在运行的服务跑 42 项剧情断言
+```
+
+`scripts/selfcheck_http.py` 只依赖标准库，也可指向 Compose 服务：
+`python3 scripts/selfcheck_http.py http://localhost:8000`（会先调用
+`/api/demo/reset` 重置数据）。
+
+## API 一览
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | 健康检查 |
+| GET | `/api/groups` | 小组列表（含各状态场计数） |
+| POST | `/api/groups` | 建 2–6 人单循环组，自动生成 C(n,2) 场对阵 |
+| GET | `/api/groups/{id}` | 小组详情：球员、全部场次、已赛胜场表 |
+| GET | `/api/groups/{id}/standings` | 15 场齐备时返回正式排名与前两名；否则返回已赛胜场表 |
+| GET | `/api/groups/{id}/skip-audit` | 免打/待补赛清单及每场当前核查结论 |
+| GET/POST | `/api/matches/{id}/check` | **免打核查**：枚举 + 见证赛果 + 两份名单 |
+| POST | `/api/matches/{id}/skip` | 登记免打（不安全返回 409 + 核查证据） |
+| POST | `/api/matches/{id}/result` | 录入赛果；对已赛场次调用即**更正**，并联动重查免打场 |
+| POST | `/api/demo/reset` | 清空并重置剧情演示数据 |
+| GET | `/api/audit?group_id=` | 审计事件（建组/播种/录入/更正/免打/撤销→待补赛） |
+
+### 剧情演示数据（启动自动播种，`/demo` 可点按）
+
+6 名球员按种子：1 林致远、2 陈骁、3 王磊、4 赵琪、5 孙悦、6 周航。
+13 场已赛，其中：
+
+- **M6（种子 2 陈骁 vs 3 王磊）未赛** —— 核查焦点。固定其余赛果
+  （见证组把另一未赛场 M15 取为孙悦胜）后：
+  - 陈骁胜 → 前两名 `[林致远(4? 当时3胜), 陈骁]`（三人同 3 胜形成循环、按种子）；
+  - 王磊胜 → 前两名 `[林致远, 王磊]`。
+  - 因此 `swing=true`，登记免打会被拒绝。
+- **M15（种子 5 孙悦 vs 6 周航）未赛** —— 免打候选。枚举 M6 的两种结果后，
+  M15 无论谁胜，前两人集合都不变 → `swing=false`，可登记免打。
+- **M1（1 林致远 vs 2 陈骁）原记陈骁胜**。把它**更正为林致远胜**后，
+  M15 的核查立即变为可左右出线：
+  - 孙悦胜 M15 → 前两名 `[林致远(4胜), 孙悦]`；
+  - 周航胜 M15 → 前两名 `[林致远, 周航]`。
+  - 服务自动把 M15 改为 `replay`（待补赛），响应 `reopened_matches` 与
+    `/api/groups/{id}/skip-audit`、审计日志均可查到触发证据。
+- 随后录入 M15 补赛（孙悦胜）与 M6（陈骁胜），15 场齐备，正式排名前两名
+  为 **林致远、孙悦**。
+
+可直接复制的命令流：
+
+```bash
+B=http://localhost:8000
+curl -X POST $B/api/demo/reset
+GID=$(curl -s $B/api/groups | python3 -c 'import sys,json;print(json.load(sys.stdin)["groups"][0]["id"])')
+curl -s $B/api/groups/$GID | python3 -m json.tool        # 找到 M6 / M15 / M1 的 id（重置后通常为 6/15/1）
+curl -s $B/api/matches/6/check | python3 -m json.tool   # swing=true + 两份名单 + witness
+curl -s -X POST $B/api/matches/6/skip -H 'Content-Type: application/json' -d '{"reason":"想省"}'  # 409
+curl -s -X POST $B/api/matches/15/skip -H 'Content-Type: application/json' -d '{"reason":"不影响出线"}'
+curl -s -X POST $B/api/matches/1/result -H 'Content-Type: application/json' -d '{"winner_id":1}'  # 更正→M15待补赛
+curl -s -X POST $B/api/matches/15/result -H 'Content-Type: application/json' -d '{"winner_id":5}' # 补赛
+curl -s -X POST $B/api/matches/6/result  -H 'Content-Type: application/json' -d '{"winner_id":2}'
+curl -s $B/api/groups/$GID/standings | python3 -m json.tool
+```
+
+## 实现要点
+
+- 核心算法在 `app/tournament.py`，为无 IO 的纯函数，便于单测：
+  - `rank_players`：排序键 `(-总胜场, -同胜场集团内相互胜场, seed, id)`；
+    相互胜场按“与该球员总胜场相同的集团”内部小循环统计，天然处理三人循环。
+  - `check_match`：已赛场次固定；自由场最多 `6 人组的 14 场`，枚举上限
+    `2^14 = 16384` 组其余赋值，每组计算两次目标场排名（最多 32768 次排名），
+    6 人规模下为毫秒–百毫秒级；找到首个改变前两人**集合**的见证即返回。
+- 持久化在 `app/db.py`（sqlite3 标准库）：`groups / players / matches /
+  audit_events` 四表；对阵按球员 id 规范化存储并有 `(group_id, a, b)` 唯一约束；
+  场次状态机 `unplayed → played`、`unplayed → skipped`、
+  `skipped → replay`（更正联动）、`replay → played`。
+- 所有免打登记与更正联动都写 `audit_events`（JSON 明细），可追溯。
+- 前端 `static/demo.html` 为零依赖原生 JS 控制台（核查面板、两份名单、见证赛果、
+  免打清单、审计流、录入/更正弹窗）；主演示面仍是 FastAPI 自动生成的 `/docs`。
+
+## 目录
+
+```
+app/
+  main.py          # FastAPI 路由、lifespan 播种、业务异常→JSON
+  db.py            # SQLite schema/连接/审计写入
+  services.py      # 建组、播种剧情、核查、免打、录入更正、联动待补赛
+  tournament.py    # 排名与全枚举核查（纯逻辑）
+static/demo.html   # /demo 控制台
+tests/             # pytest：12 个用例（核心规则 + 完整 HTTP 剧情）
+scripts/selfcheck_http.py  # 对运行服务的 42 项端到端断言
+Dockerfile
+docker-compose.yml
+requirements.txt / requirements-dev.txt
+```
+
+## 自测记录
+
+- `pytest tests/ -q`：**12 passed**（含三人循环按种子、相互胜场压过种子、
+  尖锐 swing、精选剧情的两份名单、建组校验、完整 API 剧情、404 等）。
+- 真实 `uvicorn app.main:app` 启动后运行 `scripts/selfcheck_http.py`：
+  **42 项断言全部通过**，覆盖：`/docs`、`/demo` 可访问；焦点场核查返回
+  `{林,陈}` ↔ `{林,王}` 与 14 场见证；免打被 409 拒绝且带证据；安全场登记成功；
+  更正 M1 后 M15 自动 `replay` 且联动名单为 `{林,孙}` ↔ `{林,周}`；
+  补赛与焦点场录入后终榜前二 `[林致远, 孙悦]`；审计四类事件齐全。
+
+## 本沙箱环境的限制（如实说明）
+
+- 该工作环境没有 Docker 守护进程（无 `/var/run/docker.sock`、无 docker CLI、
+  当前用户无 root/sudo），因此**未能在本机实际执行 `docker compose up`**。
+  Compose 文件已通过 YAML 解析与字段级核对，Dockerfile 使用的依赖版本
+  （fastapi 0.165.1 / uvicorn 0.55.0）已在本机 Python 3.11 虚拟环境中从 PyPI
+  成功安装并运行；容器内为 Python 3.12，代码使用 `from __future__ import annotations`
+  与 Pydantic v2，兼容 3.12。在具备 Docker 的环境中按上述命令即可启动。
+- 若你的环境也无法用 Docker，可按“本地直接运行”一节用 uvicorn 获得完全相同的服务。

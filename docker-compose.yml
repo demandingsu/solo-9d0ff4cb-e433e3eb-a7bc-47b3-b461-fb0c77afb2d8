@@ -1,0 +1,24 @@
+services:
+  tabletennis-skip-check:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tabletennis-skip-check:1.0.0
+    container_name: tabletennis-skip-check
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在命名卷中，容器重建后数据保留
+      APP_DB_PATH: /data/tabletennis.db
+    volumes:
+      - tt-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 6s
+
+volumes:
+  tt-data:

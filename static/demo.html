@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>乒乓球免打核查 · 演示控制台</title>
+<style>
+  :root {
+    --bg:#f4f6fa; --card:#ffffff; --ink:#1f2733; --muted:#6b7688;
+    --line:#e3e8f0; --brand:#1f5fd0; --brand-d:#174a9e;
+    --ok:#1a8754; --ok-bg:#e7f6ee; --warn:#b3541e; --warn-bg:#fdeee2;
+    --bad:#c0392b; --bad-bg:#fdecea; --skip:#7a4fd0; --skip-bg:#f1ebfd;
+    --replay:#b8860b; --replay-bg:#fdf3d7;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;
+         background:var(--bg); color:var(--ink); font-size:14px; }
+  header { background:linear-gradient(120deg,#163d7a,#1f5fd0); color:#fff; padding:18px 28px; }
+  header h1 { margin:0 0 4px; font-size:20px; }
+  header p { margin:0; opacity:.85; font-size:13px; }
+  header .links a { color:#dbe7ff; margin-right:16px; }
+  main { max-width:1180px; margin:22px auto; padding:0 18px 60px; display:grid; gap:18px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px;
+          box-shadow:0 1px 3px rgba(20,40,80,.05); }
+  .card h2 { margin:0 0 12px; font-size:16px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .card h2 .sub { font-weight:400; font-size:12px; color:var(--muted); }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th,td { padding:7px 9px; border-bottom:1px solid var(--line); text-align:left; vertical-align:middle; }
+  th { color:var(--muted); font-weight:600; white-space:nowrap; }
+  tr:hover td { background:#fafbfe; }
+  .tag { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap; }
+  .t-unplayed { background:#eef2f8; color:#51607a; }
+  .t-played { background:var(--ok-bg); color:var(--ok); }
+  .t-skipped { background:var(--skip-bg); color:var(--skip); }
+  .t-replay { background:var(--replay-bg); color:var(--replay); }
+  button { border:1px solid var(--brand); background:#fff; color:var(--brand); border-radius:7px;
+            padding:4px 11px; font-size:12.5px; cursor:pointer; margin:1px 2px; }
+  button:hover { background:#eef4ff; }
+  button.primary { background:var(--brand); color:#fff; }
+  button.primary:hover { background:var(--brand-d); }
+  button.danger { border-color:var(--bad); color:var(--bad); }
+  button.danger:hover { background:var(--bad-bg); }
+  button.ghost { border-color:var(--line); color:var(--muted); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .badge-seed { display:inline-block; min-width:20px; text-align:center; background:#e8eef9; color:#2c4a86;
+                border-radius:5px; font-size:11px; padding:1px 5px; margin-right:6px; }
+  .win { color:var(--ok); font-weight:700; }
+  .lose { color:var(--muted); }
+  .banner { border-radius:10px; padding:12px 16px; margin-bottom:14px; font-weight:600; }
+  .banner.swing { background:var(--bad-bg); color:var(--bad); border:1px solid #f3c2bd; }
+  .banner.safe { background:var(--ok-bg); color:var(--ok); border:1px solid #bfe6d2; }
+  .lists { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width:820px){ .lists{ grid-template-columns:1fr; } }
+  .listbox { border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .listbox h3 { margin:0; padding:10px 14px; font-size:13.5px; background:#f7f9fd; border-bottom:1px solid var(--line); }
+  .listbox h3 .q { float:right; color:var(--brand); }
+  .listbox table td, .listbox table th { padding:6px 12px; }
+  .qrow td { background:#f0f6ff; font-weight:700; }
+  .diff-name { background:#fff3cd !important; }
+  .muted { color:var(--muted); }
+  .mono { font-variant-numeric:tabular-nums; }
+  #toast { position:fixed; right:22px; bottom:22px; max-width:420px; display:flex; flex-direction:column; gap:8px; z-index:50; }
+  .toast { background:#22304a; color:#fff; padding:11px 16px; border-radius:9px; font-size:13px;
+           box-shadow:0 6px 24px rgba(0,0,0,.25); animation:in .18s ease; }
+  .toast.err { background:#8e2f24; }
+  .toast.ok { background:#1c6b46; }
+  @keyframes in { from{ transform:translateY(8px); opacity:0; } to{ transform:none; opacity:1; } }
+  dialog { border:none; border-radius:14px; padding:0; width:min(460px,92vw); box-shadow:0 20px 60px rgba(0,0,0,.3); }
+  dialog::backdrop { background:rgba(20,30,50,.45); }
+  .modal-h { padding:15px 20px; font-size:16px; font-weight:700; border-bottom:1px solid var(--line); }
+  .modal-b { padding:18px 20px; display:grid; gap:12px; }
+  .modal-f { display:grid; gap:6px; }
+  .modal-f label { font-size:13px; color:var(--muted); }
+  select,input[type=text],input[type=number],textarea { width:100%; padding:8px 10px; border:1px solid var(--line);
+            border-radius:8px; font-size:14px; font-family:inherit; }
+  .modal-f .scores { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .modal-foot { display:flex; justify-content:flex-end; gap:10px; padding:14px 20px; border-top:1px solid var(--line); background:#fafbfe; }
+  .audit-item { font-size:12.5px; padding:6px 0; border-bottom:1px dashed var(--line); }
+  .audit-item code { background:#f0f3f9; padding:1px 6px; border-radius:5px; }
+  .pill-json { font-size:11.5px; color:var(--muted); }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  @media (max-width:980px){ .grid2{ grid-template-columns:1fr; } }
+  details { margin-top:8px; }
+  summary { cursor:pointer; color:var(--brand); font-size:12.5px; }
+  .empty { color:var(--muted); padding:14px 0; text-align:center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🏓 乒乓球小组赛 · 免打核查控制台</h1>
+  <p>单循环最多 6 人 · 排名：总胜场 → 同胜场相互胜场 → 赛前种子 · 核查枚举其余场全部胜负</p>
+  <p class="links" style="margin-top:8px">
+    <a href="/docs" target="_blank">📘 Swagger /docs</a>
+    <a href="/redoc" target="_blank">📕 ReDoc</a>
+    <a href="/api/health" target="_blank">❤️ health</a>
+  </p>
+</header>
+
+<main>
+  <section class="card">
+    <h2>演示小组 <span class="sub" id="groupMeta">加载中…</span>
+      <span style="flex:1"></span>
+      <button class="ghost" onclick="loadAll()">刷新</button>
+      <button class="danger" onclick="resetDemo()">重置为剧情演示数据</button>
+    </h2>
+    <div id="players" class="row"></div>
+  </section>
+
+  <section class="card">
+    <h2>场次与免打决定 <span class="sub">点击「核查」查看可换出线的赛果与两份名单</span></h2>
+    <div style="overflow-x:auto">
+      <table id="matchTable">
+        <thead><tr><th>ID</th><th>对阵（种子）</th><th>状态</th><th>赛果/局分</th><th>操作</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card" id="checkCard" style="display:none">
+    <h2>🔍 免打核查结果 <span class="sub" id="checkTarget"></span></h2>
+    <div id="checkBody"></div>
+  </section>
+
+  <div class="grid2">
+    <section class="card">
+      <h2>📌 免打 / 待补赛清单</h2>
+      <div id="skipAudit"><div class="empty">加载中…</div></div>
+    </section>
+    <section class="card">
+      <h2>🧾 审计事件</h2>
+      <div id="auditLog"><div class="empty">加载中…</div></div>
+    </section>
+  </div>
+</main>
+
+<div id="toast"></div>
+
+<dialog id="modal">
+  <div class="modal-h" id="modalTitle"></div>
+  <div class="modal-b" id="modalBody"></div>
+  <div class="modal-foot">
+    <button class="ghost" onclick="closeModal()">取消</button>
+    <button class="primary" id="modalOk">确定</button>
+  </div>
+</dialog>
+
+<script>
+let GROUP_ID = null;
+let GROUP = null;
+
+const STATUS_TEXT = {unplayed:'未赛', played:'已赛', skipped:'免打', replay:'待补赛'};
+
+function esc(s){ return String(s??'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function toast(msg, kind=''){
+  const box = document.getElementById('toast');
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind; el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(()=>el.remove(), 5200);
+}
+async function api(path, opts){
+  const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts));
+  let data = null;
+  try { data = await r.json(); } catch(e){}
+  if (!r.ok) {
+    const err = new Error(data?.detail?.message || ('HTTP ' + r.status));
+    err.status = r.status; err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+async function loadAll(){
+  try {
+    const gs = await api('/api/groups');
+    if (!gs.groups.length) { document.getElementById('groupMeta').textContent='无小组，请 POST /api/groups'; return; }
+    GROUP_ID = gs.groups[0].id;
+    GROUP = await api('/api/groups/' + GROUP_ID);
+    renderPlayers(); renderMatches(); loadSkipAudit(); loadAudit();
+    document.getElementById('groupMeta').textContent =
+      `#${GROUP.id} ${GROUP.name} · ${GROUP.players.length} 人 · ${GROUP.matches.length} 场`;
+  } catch(e){ toast('加载失败：'+e.message, 'err'); }
+}
+
+function playerChip(p){
+  return `<span><span class="badge-seed">${p.seed}</span>${esc(p.name)} <span class="muted">#${p.id}</span></span>`;
+}
+
+function renderPlayers(){
+  const tw = {}; GROUP.played_win_table.forEach(r => tw[r.player_id] = r);
+  document.getElementById('players').innerHTML = GROUP.players.map(p => {
+    const w = tw[p.id] || {wins:0, played:0};
+    return `<div style="border:1px solid var(--line);border-radius:10px;padding:8px 12px;background:#fbfcff">
+      ${playerChip(p)}<div class="muted" style="margin-top:3px">已赛 ${w.played} 场 · 胜 <b class="win">${w.wins}</b></div></div>`;
+  }).join('');
+}
+
+function scoreText(m){
+  if (m.status !== 'played') return '<span class="muted">—</span>';
+  const wa = m.winner_id === m.player_a_id ? 'win' : 'lose';
+  const wb = m.winner_id === m.player_b_id ? 'win' : 'lose';
+  let s = '';
+  if (m.score_a != null && m.score_b != null) s = `<span class="mono">${m.score_a}:${m.score_b}</span> `;
+  return `${s}<span class="${wa}">${esc(m.player_a.name)}</span> / <span class="${wb}">${esc(m.player_b.name)}</span>`;
+}
+
+function matchActions(m){
+  const btns = [];
+  btns.push(`<button onclick="checkMatch(${m.id})">🔍 核查</button>`);
+  if (m.status==='unplayed') {
+    btns.push(`<button class="primary" onclick="openResultModal(${m.id})">录入赛果</button>`);
+    btns.push(`<button onclick="openSkipModal(${m.id})">登记免打</button>`);
+  } else if (m.status==='played') {
+    btns.push(`<button class="danger" onclick="openResultModal(${m.id},true)">更正赛果</button>`);
+  } else if (m.status==='replay') {
+    btns.push(`<button class="primary" onclick="openResultModal(${m.id})">录入补赛</button>`);
+  } else if (m.status==='skipped') {
+    btns.push(`<span class="muted" title="${esc(m.skip_reason||'')}">理由：${esc(m.skip_reason||'未填写')}</span>`);
+  }
+  return btns.join('');
+}
+
+function renderMatches(){
+  const tbody = document.querySelector('#matchTable tbody');
+  tbody.innerHTML = GROUP.matches.map(m => `
+    <tr>
+      <td class="mono">M${m.id}</td>
+      <td><span class="badge-seed">${m.player_a.seed}</span>${esc(m.player_a.name)}
+          <span class="muted">vs</span>
+          <span class="badge-seed">${m.player_b.seed}</span>${esc(m.player_b.name)}</td>
+      <td><span class="tag t-${m.status}">${STATUS_TEXT[m.status]}</span></td>
+      <td>${scoreText(m)}</td>
+      <td style="white-space:nowrap">${matchActions(m)}</td>
+    </tr>`).join('');
+}
+
+async function checkMatch(id){
+  try {
+    const d = await api('/api/matches/'+id+'/check');
+    renderCheck(d);
+    document.getElementById('checkCard').style.display = '';
+    document.getElementById('checkCard').scrollIntoView({behavior:'smooth', block:'start'});
+  } catch(e){
+    if (e.data && e.data.detail && e.data.detail.check) renderCheck(e.data.detail.check);
+    toast('核查失败：'+(e.data?.detail?.message || e.message), 'err');
+  }
+}
+
+function rankTable(entries, topIds){
+  return `<table><thead><tr><th>名次</th><th>种子</th><th>球员</th><th>总胜场</th><th>相互胜场</th></tr></thead><tbody>
+    ${entries.map(e => `<tr class="${e.rank<=2?'qrow':''}">
+      <td>${e.rank}</td><td>${e.seed}</td><td>${esc(e.name)} <span class="muted">#${e.player_id}</span></td>
+      <td class="mono">${e.wins}</td><td class="mono">${e.h2h_wins}</td></tr>`).join('')}
+    </tbody></table>`;
+}
+
+function nameOf(id){ const p = GROUP.players.find(x=>x.id===id); return p? p.name : ('#'+id); }
+
+function renderCheck(d){
+  const t = d.target_match;
+  document.getElementById('checkTarget').textContent =
+    `M${t.match_id} ${t.player_a.name}(种子${t.player_a.seed}) vs ${t.player_b.name}(种子${t.player_b.seed}) · 枚举 ${d.other_assignment_count} 组其余场赛果 × 2 种目标胜负`;
+  const banner = d.swing
+    ? `<div class="banner swing">⚠️ 结论：<b>换赢家会换掉晋级人选</b> —— 本场不能登记免打。${d.witness?`找到第 ${d.witness.assignment_index} 组见证赛果。`:''}</div>`
+    : `<div class="banner safe">✅ 结论：<b>无论其余场怎么打，本场两种胜负下晋级人选都相同</b>${d.order_only_swap?'（仅前两名内部顺序可能变化）':''} —— 可以登记免打。</div>`;
+
+  let witnessHtml = '';
+  if (d.witness) {
+    const wr = d.witness.other_results;
+    witnessHtml = `<details open><summary>见证用「其余场赛果」一组（固定后 toggle 目标场赢家）</summary>
+      <div style="overflow-x:auto;margin-top:8px"><table>
+      <thead><tr><th>场次</th><th>对阵</th><th>该组假设胜方</th></tr></thead><tbody>
+      ${wr.map(r => `<tr><td class="mono">M${r.match_id}</td>
+        <td>${esc(r.player_a_name)} vs ${esc(r.player_b_name)}</td>
+        <td class="win">${esc(r.winner_name)}</td></tr>`).join('')}
+      </tbody></table></div></details>`;
+  }
+
+  document.getElementById('checkBody').innerHTML = banner +
+    `<div class="lists">
+      <div class="listbox"><h3>若 <span class="win">${esc(t.player_a.name)}</span> 胜目标场 → 晋级名单</h3>${rankTable(d.ranking_if_a_wins)}</div>
+      <div class="listbox"><h3>若 <span class="win">${esc(t.player_b.name)}</span> 胜目标场 → 晋级名单</h3>${rankTable(d.ranking_if_b_wins)}</div>
+    </div>` + witnessHtml;
+}
+
+function openModal(title, bodyHtml, onOk){
+  document.getElementById('modalTitle').textContent = title;
+  document.getElementById('modalBody').innerHTML = bodyHtml;
+  const ok = document.getElementById('modalOk');
+  const n = ok.cloneNode(true); ok.parentNode.replaceChild(n, ok);
+  n.addEventListener('click', async () => { try { await onOk(); closeModal(); } catch(e){ toast(e.message,'err'); } });
+  document.getElementById('modal').showModal();
+}
+function closeModal(){ document.getElementById('modal').close(); }
+
+function openResultModal(id, isCorrection){
+  const m = GROUP.matches.find(x=>x.id===id);
+  const opts = [m.player_a, m.player_b].map(p =>
+    `<option value="${p.player_id}" ${m.winner_id===p.player_id?'selected':''}>种子${p.seed} · ${esc(p.name)} (#${p.player_id})</option>`).join('');
+  const body = `
+    <div class="modal-f"><label>胜方${isCorrection?'（更正后）':''}</label><select id="m-winner">${opts}</select></div>
+    <div class="modal-f"><label>局分（可选，按 A / B 方顺序）</label>
+      <div class="scores">
+        <input type="number" id="m-sa" min="0" max="99" placeholder="${esc(m.player_a.name)} 局分" value="${m.score_a??''}">
+        <input type="number" id="m-sb" min="0" max="99" placeholder="${esc(m.player_b.name)} 局分" value="${m.score_b??''}">
+      </div></div>
+    <div class="muted" style="font-size:12px">提交后若为已赛场次的更正，系统将自动重查全部免打场；若免打决定因此失效，会自动改列「待补赛」。</div>`;
+  openModal(isCorrection ? `更正 M${id} 赛果` : `录入 M${id} 赛果`, body, async () => {
+    const winner_id = parseInt(document.getElementById('m-winner').value, 10);
+    const saRaw = document.getElementById('m-sa').value, sbRaw = document.getElementById('m-sb').value;
+    const payload = { winner_id };
+    if (saRaw !== '' && sbRaw !== '') { payload.score_a = parseInt(saRaw,10); payload.score_b = parseInt(sbRaw,10); }
+    const res = await api(`/api/matches/${id}/result`, {method:'POST', body:JSON.stringify(payload)});
+    const reopened = res.reopened_matches || [];
+    toast((res.corrected?'已更正赛果。':'赛果已录入。') +
+      (reopened.length ? ` 联动：${reopened.map(r=>'M'+r.match_id).join('、')} 已改列待补赛！` : ''),
+      reopened.length ? 'err' : 'ok');
+    await loadAll();
+    if (reopened.length) checkMatch(reopened[0].match_id);
+  });
+}
+
+function openSkipModal(id){
+  const body = `<div class="modal-f"><label>免打理由（可选）</label>
+    <textarea id="m-reason" rows="3" placeholder="例如：该场无论何种赛果均不影响前两名出线"></textarea></div>
+    <div class="muted" style="font-size:12px">提交前服务端会执行全枚举核查；若存在可换出线的情形，请求将被拒绝并返回见证赛果与两份名单。</div>`;
+  openModal(`登记 M${id} 免打`, body, async () => {
+    const reason = document.getElementById('m-reason').value;
+    try {
+      const res = await api(`/api/matches/${id}/skip`, {method:'POST', body:JSON.stringify({reason})});
+      toast(`M${id} 已登记免打（枚举 ${res.check.other_assignment_count} 组其余场，全部不影响人选）`, 'ok');
+      renderCheck(res.check);
+      document.getElementById('checkCard').style.display='';
+      await loadAll();
+    } catch(e) {
+      const d = e.data?.detail;
+      if (d && d.check) { renderCheck(d.check); document.getElementById('checkCard').style.display='';
+        document.getElementById('checkCard').scrollIntoView({behavior:'smooth'}); }
+      toast('免打被拒绝：' + (d?.message || e.message), 'err');
+      // 不 rethrow：openModal 的包装器会照常关闭弹窗，核查面板已展示证据。
+    }
+  });
+}
+
+async function resetDemo(){
+  if (!confirm('将清空当前全部数据并重置为剧情演示小组，确定？')) return;
+  const r = await api('/api/demo/reset', {method:'POST'});
+  GROUP_ID = r.group.id;
+  toast('演示数据已重置', 'ok');
+  document.getElementById('checkCard').style.display='none';
+  await loadAll();
+}
+
+async function loadSkipAudit(){
+  try {
+    const d = await api('/api/groups/'+GROUP_ID+'/skip-audit');
+    const box = document.getElementById('skipAudit');
+    if (!d.skip_matches.length) { box.innerHTML = '<div class="empty">尚无免打或待补赛场次</div>'; return; }
+    box.innerHTML = d.skip_matches.map(m => {
+      const cls = m.status==='skipped' ? 't-skipped' : 't-replay';
+      let extra = '';
+      if (m.status==='skipped' && m.current_check) {
+        const c = m.current_check;
+        extra = `<div style="margin-top:6px;font-size:12.5px">当前核查：
+          <span class="tag ${c.swing?'t-replay':'t-played'}">${c.swing?'已可左右出线':'仍安全'}</span>
+          <span class="muted">枚举 ${c.other_assignment_count} 组</span>
+          <button onclick="checkMatch(${m.id})">查看详情</button></div>`;
+      } else if (m.status==='replay' && m.replay_trigger) {
+        const t = m.replay_trigger;
+        extra = `<div style="margin-top:6px;font-size:12.5px" class="muted">
+          触发于更正场 M${t.trigger_match_id}；两份名单：
+          ${(t.qualifiers_if_a_wins||[]).map(e=>esc(e.name)).join('、')} ↔
+          ${(t.qualifiers_if_b_wins||[]).map(e=>esc(e.name)).join('、')}</div>`;
+      }
+      return `<div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px">
+        <div><b>M${m.id}</b> ${esc(m.player_a.name)} vs ${esc(m.player_b.name)}
+          <span class="tag ${cls}">${STATUS_TEXT[m.status]}</span></div>${extra}</div>`;
+    }).join('');
+  } catch(e){ document.getElementById('skipAudit').innerHTML = '<div class="empty">加载失败</div>'; }
+}
+
+async function loadAudit(){
+  try {
+    const d = await api('/api/audit?group_id='+GROUP_ID+'&limit=30');
+    const box = document.getElementById('auditLog');
+    if (!d.events.length) { box.innerHTML='<div class="empty">暂无事件</div>'; return; }
+    const kindText = {group_created:'建组', demo_seeded:'演示播种', result_recorded:'录入赛果',
+      result_corrected:'更正赛果', result_reaffirmed:'重复提交', skip_registered:'登记免打',
+      skip_revoked_pending_replay:'撤销免打→待补赛'};
+    box.innerHTML = d.events.map(e => `
+      <div class="audit-item"><code>${esc(e.created_at)}</code>
+        <b>${esc(kindText[e.kind]||e.kind)}</b>
+        ${e.match_id?`· M${e.match_id}`:''}
+        <span class="pill-json">${esc(JSON.stringify(e.detail))}</span></div>`).join('');
+  } catch(e){ document.getElementById('auditLog').innerHTML='<div class="empty">加载失败</div>'; }
+}
+
+loadAll();
+</script>
+</body>
+</html>
