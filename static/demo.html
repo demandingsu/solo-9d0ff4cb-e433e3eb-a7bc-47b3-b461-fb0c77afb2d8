@@ -108,7 +108,10 @@
   </section>
 
   <section class="card">
-    <h2>场次与免打决定 <span class="sub">点击「核查」查看可换出线的赛果与两份名单</span></h2>
+    <h2>场次与免打决定 <span class="sub">点击「核查」查看可换出线的赛果与两份名单</span>
+      <span style="flex:1"></span>
+      <button class="primary" onclick="openBatchModal()">📦 批量录分（一笔多场，整批一轮重查）</button>
+    </h2>
     <div style="overflow-x:auto">
       <table id="matchTable">
         <thead><tr><th>ID</th><th>对阵（种子）</th><th>状态</th><th>赛果/局分</th><th>操作</th></tr></thead>
@@ -343,6 +346,65 @@ function openSkipModal(id){
   });
 }
 
+function openBatchModal(){
+  const rows = GROUP.matches.map(m => {
+    const opts = [m.player_a, m.player_b].map(p =>
+      `<option value="${p.player_id}" ${m.winner_id===p.player_id?'selected':''}>种子${p.seed} · ${esc(p.name)}</option>`).join('');
+    return `<tr data-mid="${m.id}">
+      <td class="mono">M${m.id}</td>
+      <td><span class="badge-seed">${m.player_a.seed}</span>${esc(m.player_a.name)}
+          <span class="muted">vs</span>
+          <span class="badge-seed">${m.player_b.seed}</span>${esc(m.player_b.name)}
+          <span class="tag t-${m.status}" style="margin-left:6px">${STATUS_TEXT[m.status]}</span></td>
+      <td><select class="b-winner" data-mid="${m.id}" ${m.status==='skipped'?'disabled':''}>${opts}</select></td>
+      <td><input type="checkbox" class="b-pick" data-mid="${m.id}" ${m.status==='skipped'?'disabled title="免打场不能直接录分，请先在单场操作中处理"':''}></td>
+    </tr>`;
+  }).join('');
+  const body = `
+    <div class="muted" style="font-size:12.5px">
+      勾选要纳入本批的场次（同组、批内互异）；对已赛场勾选即“更正”。整笔原子提交：
+      任一场无效或写入失败都会<b>整批退回</b>；成功后免打只按整批录完的赛况<b>重查一轮</b>，
+      响应给出本批实际改列待补赛的场次。
+    </div>
+    <div style="max-height:320px;overflow:auto;border:1px solid var(--line);border-radius:8px">
+      <table style="font-size:12.5px">
+        <thead><tr><th>场次</th><th>对阵 / 现状态</th><th>胜方</th><th>纳入本批</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div id="b-msg" class="muted" style="font-size:12.5px"></div>`;
+  openModal('📦 批量录分（同组多场一笔提交）', body, async () => {
+    const picks = [...document.querySelectorAll('.b-pick:checked')];
+    if (!picks.length) throw new Error('请至少勾选一场');
+    const seen = new Set();
+    const items = picks.map(cb => {
+      const mid = parseInt(cb.dataset.mid, 10);
+      if (seen.has(mid)) throw new Error('批内场次互异，出现重复 M' + mid);
+      seen.add(mid);
+      const sel = document.querySelector(`.b-winner[data-mid="${mid}"]`);
+      return { match_id: mid, winner_id: parseInt(sel.value, 10) };
+    });
+    const res = await api(`/api/groups/${GROUP_ID}/results/batch`,
+      {method:'POST', body: JSON.stringify({items})});
+    const reopened = res.reopened_matches || [];
+    toast(`批量提交 ${res.batch_size} 场成功，免打整批重查 ${res.reevaluate_rounds} 轮。` +
+      (reopened.length ? ` 联动待补赛：${reopened.map(r=>'M'+r.match_id).join('、')}` : ' 无场次改列待补赛。'),
+      reopened.length ? 'err' : 'ok');
+    await loadAll();
+    if (reopened.length) checkMatch(reopened[0].match_id);
+  });
+  // 弹窗打开后同步勾选计数
+  setTimeout(() => {
+    const msg = document.getElementById('b-msg');
+    const refresh = () => {
+      const n = document.querySelectorAll('.b-pick:checked').length;
+      msg.textContent = n ? `已勾选 ${n} 场，将一笔原子提交` : '尚未勾选场次';
+    };
+    document.querySelectorAll('.b-pick').forEach(cb => cb.addEventListener('change', refresh));
+    refresh();
+  }, 0);
+}
+
 async function resetDemo(){
   if (!confirm('将清空当前全部数据并重置为剧情演示小组，确定？')) return;
   const r = await api('/api/demo/reset', {method:'POST'});
@@ -387,7 +449,7 @@ async function loadAudit(){
     if (!d.events.length) { box.innerHTML='<div class="empty">暂无事件</div>'; return; }
     const kindText = {group_created:'建组', demo_seeded:'演示播种', result_recorded:'录入赛果',
       result_corrected:'更正赛果', result_reaffirmed:'重复提交', skip_registered:'登记免打',
-      skip_revoked_pending_replay:'撤销免打→待补赛'};
+      skip_revoked_pending_replay:'撤销免打→待补赛', results_batch_recorded:'批量录分（一笔提交）'};
     box.innerHTML = d.events.map(e => `
       <div class="audit-item"><code>${esc(e.created_at)}</code>
         <b>${esc(kindText[e.kind]||e.kind)}</b>

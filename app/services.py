@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
-from typing import Any, Sequence
+import sqlite3
+from contextlib import contextmanager
+from typing import Any, Iterator, Sequence
 
 from . import db
 from .tournament import (
@@ -31,6 +32,37 @@ class BusinessError(Exception):
         self.message = message
         self.status_code = status_code
         self.payload = payload or {}
+
+
+# 单批录分允许的最大场次数（6 人单循环至多 15 场）。
+BATCH_MAX_ITEMS = 15
+
+
+@contextmanager
+def write_transaction(conn) -> Iterator[None]:
+    """以 BEGIN IMMEDIATE 开启写事务。
+
+    立即获取 RESERVED 锁，使同组（乃至全库）的多笔录分在写入层串行化：
+    后提交者拿到锁时，前一笔的赛果与待补赛联动已经提交，重查必然基于
+    “当时已生效的赛果 + 本次改动”。任何异常都整体回滚，保证一笔批处理
+    的赛果、场次状态变更与审计记录同生共死。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _as_business_error(exc: sqlite3.Error) -> BusinessError:
+    """把底层 SQLite 写入失败翻译为业务错误（调用方随后回滚整批）。"""
+    return BusinessError(
+        "DB_WRITE_FAILED",
+        f"数据库写入失败，整批赛果已退回：{exc}",
+        status_code=500,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -421,33 +453,49 @@ def register_skip(conn, match_id: int, reason: str | None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 赛果录入 / 更正 + 免打场联动
+# 赛果录入 / 更正 + 免打场联动（单场与批量共用同一核心）
 # ---------------------------------------------------------------------------
 
-def record_result(
-    conn,
-    match_id: int,
-    winner_id: int,
-    score_a: int | None = None,
-    score_b: int | None = None,
-) -> dict[str, Any]:
-    row = get_match_row(conn, match_id)
-    gid = row["group_id"]
-    player_ids = {r["id"] for r in get_player_rows(conn, gid)}
+def _validate_result_item(conn, row, winner_id: int, score_a, score_b) -> None:
+    """对单场赛果做写入前校验；不通过抛 BusinessError（调用方负责回滚整批）。"""
     if winner_id not in (row["player_a_id"], row["player_b_id"]):
         raise BusinessError(
             "WINNER_NOT_IN_MATCH",
-            f"胜方必须是本场球员（id {row['player_a_id']} 或 {row['player_b_id']}）",
+            f"场次 {row['id']} 的胜方必须是本场球员"
+            f"（id {row['player_a_id']} 或 {row['player_b_id']}）",
             status_code=422,
+            payload={"match_id": row["id"], "winner_id": winner_id},
         )
-    if score_a is not None and (score_a < 0 or score_b is None or score_b < 0):
-        raise BusinessError("VALIDATION_ERROR", "局分必须为非负整数且双方同时提供", status_code=422)
+    if score_a is not None and (score_b is None or score_b < 0) or (
+        score_b is not None and score_a is None
+    ):
+        raise BusinessError(
+            "VALIDATION_ERROR",
+            f"场次 {row['id']} 的局分必须为非负整数且双方同时提供",
+            status_code=422,
+            payload={"match_id": row["id"]},
+        )
 
+
+def _apply_one_result(
+    conn,
+    row,
+    winner_id: int,
+    score_a: int | None,
+    score_b: int | None,
+    ts: str,
+) -> dict[str, Any]:
+    """在当前事务内写入一场赛果并追加该场审计事件，返回该场的变更摘要。
+
+    调用前必须已通过 _validate_result_item。对已赛场次即为“更正”。
+    """
+    match_id = row["id"]
+    gid = row["group_id"]
     was_played = row["status"] == STATUS_PLAYED and row["winner_id"] is not None
     old_winner = row["winner_id"]
+    old_status = row["status"]
     corrected = was_played and old_winner != winner_id
 
-    ts = db.now_iso()
     conn.execute(
         "UPDATE matches SET status=?, winner_id=?, score_a=COALESCE(?, score_a), "
         "score_b=COALESCE(?, score_b), played_at=? WHERE id=?",
@@ -470,6 +518,7 @@ def record_result(
             },
         )
     else:
+        kind = "result_recorded"
         db.add_audit(
             conn,
             "result_recorded",
@@ -478,15 +527,156 @@ def record_result(
             detail={"winner_id": winner_id, "score_a": score_a, "score_b": score_b},
         )
 
-    reopened = reevaluate_skips(conn, gid, trigger_match_id=match_id)
-    conn.commit()
-
-    updated = get_match_row(conn, match_id)
     return {
-        "match": match_serialized(conn, updated),
-        "corrected": corrected,
+        "match_id": match_id,
+        "previous_status": old_status,
         "previous_winner_id": old_winner if was_played else None,
+        "winner_id": winner_id,
+        "corrected": corrected,
+        "audit_kind": kind,
+    }
+
+
+def record_results_batch(
+    conn,
+    group_id: int,
+    items: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """一笔录入/更正同组多场赛果（原子批处理）。
+
+    * 批内场次必须互异，且全部属于同一小组；
+    * 全部校验通过后才写入；任一场无效或写入失败，整批回滚——
+      本批的赛果、待补赛联动与审计记录一并撤回；
+    * 所有赛果落库后只对免打场做 **一轮** 重查，按整批录完后的赛况决定
+      哪些场次实际改列待补赛；
+    * BEGIN IMMEDIATE 保证与其他录分（单场/批量）交错时，后提交者基于
+      当时已生效的赛果重查，同场以最后一次成功提交为准。
+    """
+    # 结构校验在事务外即可拒绝（不触碰库状态）。
+    if not items:
+        raise BusinessError("BATCH_EMPTY", "批量录分至少包含一场赛果", status_code=422)
+    if len(items) > BATCH_MAX_ITEMS:
+        raise BusinessError(
+            "BATCH_TOO_LARGE",
+            f"单批最多 {BATCH_MAX_ITEMS} 场（6 人单循环总场数），当前 {len(items)} 场",
+            status_code=422,
+        )
+    match_ids = [int(it["match_id"]) for it in items]
+    dupes = sorted({mid for mid in match_ids if match_ids.count(mid) > 1})
+    if dupes:
+        raise BusinessError(
+            "BATCH_DUPLICATE_MATCH",
+            f"批内场次必须互异，重复场次 id：{dupes}",
+            status_code=422,
+            payload={"duplicate_match_ids": dupes},
+        )
+
+    ts = db.now_iso()
+    try:
+        with write_transaction(conn):
+            # 锁内读取：小组、场次与球员均为“当时已生效”的已提交快照。
+            get_group_row(conn, group_id)
+            group_player_ids = {r["id"] for r in get_player_rows(conn, group_id)}
+            rows_by_id: dict[int, Any] = {}
+            for mid in match_ids:
+                row = get_match_row(conn, mid)  # 不存在 -> 404 MATCH_NOT_FOUND
+                if row["group_id"] != group_id:
+                    raise BusinessError(
+                        "MATCH_NOT_IN_GROUP",
+                        f"场次 {mid} 不属于小组 {group_id}，批量录分仅限同组场次",
+                        status_code=422,
+                        payload={"match_id": mid, "group_id": group_id},
+                    )
+                rows_by_id[mid] = row
+
+            # 先整批校验，再整批写入：任何无效赛果都不会留下半成品。
+            for it in items:
+                row = rows_by_id[int(it["match_id"])]
+                if row["player_a_id"] not in group_player_ids:
+                    # 理论上被外键约束挡住，这里给出明确业务错误。
+                    raise BusinessError(
+                        "WINNER_NOT_IN_MATCH",
+                        f"场次 {row['id']} 的参赛球员不属于小组 {group_id}",
+                        status_code=422,
+                        payload={"match_id": row["id"]},
+                    )
+                _validate_result_item(
+                    conn, row, int(it["winner_id"]), it.get("score_a"), it.get("score_b")
+                )
+
+            applied: list[dict[str, Any]] = []
+            for it in items:
+                applied.append(
+                    _apply_one_result(
+                        conn,
+                        rows_by_id[int(it["match_id"])],
+                        int(it["winner_id"]),
+                        it.get("score_a"),
+                        it.get("score_b"),
+                        ts,
+                    )
+                )
+
+            # 整批赛果已全部生效，免打只按最终赛况重查这一轮。
+            # 单元素批（即单场入口）保留触发场 id，多场批触发源为整批，记 None。
+            trigger_match_id = match_ids[0] if len(match_ids) == 1 else None
+            reopened = reevaluate_skips(conn, group_id, trigger_match_id=trigger_match_id)
+
+            db.add_audit(
+                conn,
+                "results_batch_recorded",
+                group_id=group_id,
+                detail={
+                    "batch_size": len(items),
+                    "match_ids": match_ids,
+                    "corrected_match_ids": [a["match_id"] for a in applied if a["corrected"]],
+                    "reopened_match_ids": [r["match_id"] for r in reopened],
+                    "submitted_at": ts,
+                },
+            )
+    except sqlite3.Error as exc:
+        # with write_transaction 已执行 rollback；转换为业务错误返回给上层。
+        raise _as_business_error(exc) from exc
+
+    matches = [match_serialized(conn, get_match_row(conn, mid)) for mid in match_ids]
+    return {
+        "group_id": group_id,
+        "batch_size": len(items),
+        "submitted_at": ts,
+        "reevaluate_rounds": 1,
+        "results": matches,
+        "changes": applied,
         "reopened_matches": reopened,
+    }
+
+
+def record_result(
+    conn,
+    match_id: int,
+    winner_id: int,
+    score_a: int | None = None,
+    score_b: int | None = None,
+) -> dict[str, Any]:
+    """单场录入/更正入口：走与批量完全相同的原子批处理（单元素批）。"""
+    row = get_match_row(conn, match_id)
+    batch = record_results_batch(
+        conn,
+        row["group_id"],
+        [
+            {
+                "match_id": match_id,
+                "winner_id": winner_id,
+                "score_a": score_a,
+                "score_b": score_b,
+            }
+        ],
+    )
+    change = batch["changes"][0]
+    return {
+        "match": batch["results"][0],
+        "corrected": change["corrected"],
+        "previous_winner_id": change["previous_winner_id"],
+        "reopened_matches": batch["reopened_matches"],
     }
 
 

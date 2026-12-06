@@ -44,7 +44,9 @@ app = FastAPI(
         "- 核查未赛场：固定所有已赛场次，枚举其余未决定场次的两种胜负；"
         "若存在一组赛果使目标场换赢家后前两人名单改变，返回该组赛果与两份名单。\n"
         "- 只有所有组合都不影响晋级人选，才允许登记免打；免打场仍按两种胜负参与推算。\n"
-        "- 已赛结果更正后自动重查全部免打场，一旦重新可左右出线，自动改列「待补赛」。\n\n"
+        "- 已赛结果更正后自动重查全部免打场，一旦重新可左右出线，自动改列「待补赛」。\n"
+        "- 支持同组多场赛果**批量原子录入/更正**（`POST /api/groups/{id}/results/batch`）："
+        "批内场次互异、整批只重查一轮、失败整批退回；单场入口照常使用。\n\n"
         "启动时自动播种一个可走通完整剧情的 6 人演示小组；`POST /api/demo/reset` 可随时重置。"
     ),
     version="1.0.0",
@@ -107,6 +109,22 @@ class ResultIn(BaseModel):
     winner_id: int = Field(..., description="胜方球员 id（必须是本场双方之一）")
     score_a: int | None = Field(None, ge=0, le=99, description="canonical A 方局分（可选）")
     score_b: int | None = Field(None, ge=0, le=99, description="canonical B 方局分（可选）")
+
+
+class BatchResultItemIn(BaseModel):
+    match_id: int = Field(..., description="场次 id；同一批内不得重复")
+    winner_id: int = Field(..., description="胜方球员 id（必须是该场双方之一）")
+    score_a: int | None = Field(None, ge=0, le=99, description="canonical A 方局分（可选）")
+    score_b: int | None = Field(None, ge=0, le=99, description="canonical B 方局分（可选）")
+
+
+class BatchResultsIn(BaseModel):
+    items: list[BatchResultItemIn] = Field(
+        ...,
+        min_length=1,
+        max_length=15,
+        description="同组多场赛果（1–15 场）；批内场次须互异，整笔原子提交、整笔退回",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -223,4 +241,29 @@ def register_skip(match_id: int, body: SkipIn | None = None, conn=Depends(get_co
 def record_result(match_id: int, body: ResultIn, conn=Depends(get_conn)):
     return services.record_result(
         conn, match_id, body.winner_id, body.score_a, body.score_b
+    )
+
+
+@app.post(
+    "/api/groups/{group_id}/results/batch",
+    tags=["赛果"],
+    status_code=200,
+    summary="一笔原子录入/更正同组多场赛果：整批只重查一轮免打，失败整批退回",
+)
+def record_results_batch(group_id: int, body: BatchResultsIn, conn=Depends(get_conn)):
+    """
+    批量录分语义：
+
+    1. `items` 中的场次必须 **互异** 且全部属于路径所指小组，每场胜方必须是该场双方之一；
+    2. 全部赛果先整批校验、再整批写入；发现无效赛果或写入失败时 **整批退回**，
+       本批的赛果、免打/待补赛状态变更与审计记录一并撤回（SQLite 事务回滚）；
+    3. 整批赛果落库后，免打按 **整批录完后的赛况** 只重查一轮，
+       响应中的 `reopened_matches` 即这批实际改列「待补赛」的场次——
+       录到一半时才影响出线、整批完成后又恢复安全的场次不会出现在其中；
+    4. 与单场入口（`POST /api/matches/{id}/result`）交错提交时，写事务串行化：
+       后提交的一笔按当时已生效的赛果加上本次改动重查，同场以最后一次成功提交为准；
+    5. 单场入口照常可用，内部走同一套单元素批处理。
+    """
+    return services.record_results_batch(
+        conn, group_id, [it.model_dump() for it in body.items]
     )

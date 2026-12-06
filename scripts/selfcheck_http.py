@@ -163,6 +163,98 @@ def main() -> int:
               "skip_revoked_pending_replay", "result_recorded"):
         must(k in kinds, f"审计事件包含 {k}")
 
+    print("\n== 9. 批量录分：整批一轮重查、中途 swing 不误列待补赛 ==")
+    # 重置并登记安全场 M(5,6) 免打
+    call("POST", "/api/demo/reset", expect=200)
+    _, detail = call("GET", f"/api/groups/{gid}", expect=200)
+    safe = find_match(detail, 5, 6)
+    m12 = find_match(detail, 1, 2)
+    m13 = find_match(detail, 1, 3)
+    lin, wang = player_id(detail, 1), player_id(detail, 3)
+    call("POST", f"/api/matches/{safe['id']}/skip", {"reason": "批量自测"}, expect=200)
+
+    # 旁证：单场只更正 M(1,2)（中途态）确实会把免打场改列待补赛
+    _, single = call("POST", f"/api/matches/{m12['id']}/result",
+                     {"winner_id": lin}, expect=200)
+    must([r["match_id"] for r in single["reopened_matches"]] == [safe["id"]],
+         "中途态（单场更正 M(1,2)）免打场改列待补赛")
+
+    # 重置后把 M(1,2) 与 M(1,3) 两场更正放进同一笔批量：终态安全，无待补赛
+    call("POST", "/api/demo/reset", expect=200)
+    _, detail = call("GET", f"/api/groups/{gid}", expect=200)
+    safe = find_match(detail, 5, 6)
+    m12 = find_match(detail, 1, 2)
+    m13 = find_match(detail, 1, 3)
+    call("POST", f"/api/matches/{safe['id']}/skip", {"reason": "批量自测2"}, expect=200)
+    _, batch = call("POST", f"/api/groups/{gid}/results/batch",
+                    {"items": [
+                        {"match_id": m12["id"], "winner_id": lin},
+                        {"match_id": m13["id"], "winner_id": wang},
+                    ]}, expect=200)
+    must(batch["batch_size"] == 2, "批量响应 batch_size=2")
+    must(batch["reevaluate_rounds"] == 1, "整批免打只重查一轮 reevaluate_rounds=1")
+    must(batch["reopened_matches"] == [], "中途一度 swing、整批后安全 => 不列入待补赛")
+    _, safe_now = call("GET", f"/api/matches/{safe['id']}", expect=200)
+    must(safe_now["status"] == "skipped", "免打场终态保持 skipped")
+    _, chk = call("GET", f"/api/matches/{safe['id']}/check", expect=200)
+    must(chk["swing"] is False, "终态复核 swing=false")
+    _, ev2 = call("GET", f"/api/audit?group_id={gid}&limit=100", expect=200)
+    must(any(e["kind"] == "results_batch_recorded" for e in ev2["events"]),
+         "审计包含 results_batch_recorded 批量事件")
+
+    print("\n== 10. 批量录分：无效赛果 / 重复场次 / 跨组 => 整批退回 ==")
+    call("POST", "/api/demo/reset", expect=200)
+    _, detail = call("GET", f"/api/groups/{gid}", expect=200)
+    headline = find_match(detail, 2, 3)
+    chen = player_id(detail, 2)
+    before_m12 = find_match(detail, 1, 2)
+
+    status_bad, bad = call("POST", f"/api/groups/{gid}/results/batch",
+                           {"items": [
+                               {"match_id": headline["id"], "winner_id": chen},
+                               {"match_id": m12["id"], "winner_id": 99999},
+                           ]}, expect=422)
+    must(bad["detail"]["code"] == "WINNER_NOT_IN_MATCH", "非法胜方 422 WINNER_NOT_IN_MATCH")
+    _, detail3 = call("GET", f"/api/groups/{gid}", expect=200)
+    must(find_match(detail3, 2, 3)["status"] == "unplayed", "回滚：第一场保持未赛")
+    must(find_match(detail3, 1, 2)["winner_id"] == before_m12["winner_id"],
+         "回滚：已赛场胜方未被改动")
+
+    _, dup = call("POST", f"/api/groups/{gid}/results/batch",
+                  {"items": [
+                      {"match_id": headline["id"], "winner_id": chen},
+                      {"match_id": headline["id"], "winner_id": wang},
+                  ]}, expect=422)
+    must(dup["detail"]["code"] == "BATCH_DUPLICATE_MATCH", "批内重复场次 422")
+
+    _, g2 = call("POST", "/api/groups",
+                 {"name": "隔壁组", "players": [{"name": "X"}, {"name": "Y"}]}, expect=200)
+    other_mid = g2["matches"][0]["id"]
+    _, cross = call("POST", f"/api/groups/{gid}/results/batch",
+                    {"items": [
+                        {"match_id": headline["id"], "winner_id": chen},
+                        {"match_id": other_mid, "winner_id": g2["players"][0]["id"]},
+                    ]}, expect=422)
+    must(cross["detail"]["code"] == "MATCH_NOT_IN_GROUP", "跨组场次 422")
+
+    _, ev3 = call("GET", f"/api/audit?group_id={gid}&limit=100", expect=200)
+    must(not any(e["kind"] == "results_batch_recorded" for e in ev3["events"]),
+         "失败批不残留批量审计事件")
+
+    print("\n== 11. 批量更正真实触发待补赛（剧情更正批量化） ==")
+    call("POST", "/api/demo/reset", expect=200)
+    _, detail = call("GET", f"/api/groups/{gid}", expect=200)
+    safe = find_match(detail, 5, 6)
+    m12 = find_match(detail, 1, 2)
+    call("POST", f"/api/matches/{safe['id']}/skip", {"reason": "待补赛批量验证"}, expect=200)
+    _, reopen_batch = call("POST", f"/api/groups/{gid}/results/batch",
+                           {"items": [{"match_id": m12["id"], "winner_id": lin,
+                                       "score_a": 3, "score_b": 2}]}, expect=200)
+    must([r["match_id"] for r in reopen_batch["reopened_matches"]] == [safe["id"]],
+         "批量更正后免打场改列待补赛")
+    _, safe_replay = call("GET", f"/api/matches/{safe['id']}", expect=200)
+    must(safe_replay["status"] == "replay", "该场状态为 replay")
+
     print(f"\n共执行 {CHECKS} 项断言。")
     if FAILURES:
         print(f"\n❌ {len(FAILURES)} 项失败：")
